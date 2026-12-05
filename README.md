@@ -29,6 +29,22 @@ To update, replace `road_array.zip` with the one from the newer release.
 - **Segmenting (long road fix).** Each strip can be cut into several DecalRoads every *N* metres, with overlap and an
   option to snap the length to whole texture repeats so the texture continues across each break. This works around
   long DecalRoads going invisible.
+- **Alternate layer stacks.** In the Layers tab, the **+** next to the tabs adds an alternate stack (up to 7 in all,
+  including the first). Each tab is its own set of layers, so every alternate can be a custom layered look. Side by
+  side, the strips take turns between the stacks: the first strip uses Alt 1 for its whole length, the next Alt 2, and
+  so on, starting over after the last stack. A tab's × removes that stack.
+- **Flip every other strip** (Array tab → Variation). Side by side, every second strip runs back to front, along its
+  whole length.
+- **First strip on the Right / Left** (Variation, shown when flipping or alternating). Sets which edge the strips are
+  counted from: by default the rightmost strip is normal and uses Alt 1, the one left of it is flipped and uses Alt 2,
+  and so on. Right and left are as seen from the first node towards the last.
+- **Variation** (Array tab). Each slider sets the most the feature can be randomized by:
+  - *Start Offset Variation* moves each strip's start forward (it starts later) or back (it starts before the start
+    line), so the strips don't all start on one line. Each strip's breaks move with its start.
+  - *Texture Length Variation* stretches or squashes each strip's texture by a random amount, so strips side by side
+    don't repeat in step. The main layer's texture length changes by up to the slider value, and other layers scale
+    with it. Each strip keeps one value along its whole length.
+  - *New random pattern* rerolls the array's random values. Each array keeps its own pattern.
 - **No overlap flicker.** Each array gets its own render priority that no other DecalRoad in the level uses, so arrays
   that cross or overlap don't flicker. It can also be set by hand or re-picked.
 - **Remembered settings.** Your last texture, layers, strip layout, segmenting, auto layers and node width are saved to

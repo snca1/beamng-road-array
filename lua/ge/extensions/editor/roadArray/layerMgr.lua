@@ -61,7 +61,7 @@ local geom = require('editor/toolUtilities/geom')
 local util = require('editor/toolUtilities/util')
 local stripGeom = require('editor/roadArray/stripGeom')
 
-local max, floor = math.max, math.floor
+local max, min, floor = math.max, math.min, math.floor
 
 local tmp1 = vec3()
 local segMarks = {} -- group id -> vec3[] where segment breaks fall (viewport preview only; runtime, never serialised).
@@ -153,7 +153,43 @@ local function markLayerId(group)
   return fallback
 end
 
--- Rebuilds all the DecalRoads of one layer: one polyline per strip, each optionally cut into length segments.
+-- Which alternate stack a layer belongs to (auto layers, hidden, belong to none: they run on every strip).
+local function layerAlt(group, layer)
+  if layer.isHidden then return nil end
+  return max(1, min(group.numAlts or 1, layer.alt or 1))
+end
+
+-- Texture length of an alternate stack (its first enabled user layer): snapping and texture stretch go by it.
+local function stackTexLen(group, alt)
+  for _, l in ipairs(group.layers) do
+    if l.isEnabled and not l.isHidden and (l.alt or 1) == alt then return l.texLen end
+  end
+  return nil
+end
+
+-- Strip k's pieces as fractions of its length: { f0, f1, alt }, all of the strip's own stack (alt). Measured on
+-- the strip's centre line so every layer of the stack (any lateral position, flipped or not) cuts at the same places.
+local function stripPlan(group, n, k, alt, texScale)
+  local t = stackTexLen(group, alt)
+  local segLen = stripGeom.effectiveSegmentLength(group, t and t * texScale) -- snaps to this strip's stretched texture.
+  local centerLen = stripGeom.centerLength(group, n, k)
+  local shift = stripGeom.startShift(group, k, centerLen) -- the strip's start moves; its breaks move with it.
+  local total = centerLen - shift
+  local plan = stripGeom.planPieces(group, total, k, 1, function() return segLen end)
+  local overlap = max(0, group.segmentOverlap or 0)
+  local out = {}
+  for c = 1, #plan do
+    local p = plan[c]
+    local s1 = (c == #plan) and total or min(total, p.s1 + overlap)
+    out[c] = {
+      f0 = total > 0 and p.s0 / total or 0, f1 = total > 0 and s1 / total or 1, alt = alt,
+    }
+  end
+  return out, shift
+end
+
+-- Rebuilds all the DecalRoads of one layer: one polyline per strip, cut into the strip's pieces. A user layer builds only
+-- on the strips that use its alternate stack (side by side: Alt 1, Alt 2, ...); auto layers build on every strip.
 local function updateLayer(group, layerIdx)
   local layer = group.layers[layerIdx]
   local divPoints, divWidths, binormals = group.divPoints, group.divWidths, group.binormals
@@ -166,7 +202,7 @@ local function updateLayer(group, layerIdx)
 
   local folder = scenetree.findObjectById(group.sceneTreeFolderId)
   local n = stripGeom.getCount(group)
-  local segLen = stripGeom.effectiveSegmentLength(group, layer.texLen)
+  local myAlt = layerAlt(group, layer)
   local spacing = decalResampleSpacing(layer)
   local halfPos = layer.position * 0.5
   local marks
@@ -177,6 +213,11 @@ local function updateLayer(group, layerIdx)
 
   local used = 0
   for k = 1, n do
+    local alt = stripGeom.stripAlt(group, n, k)
+    if myAlt and alt ~= myAlt and not marks then goto continue end -- another stack's strip.
+    local isStripFlip = stripGeom.isStripFlipped(group, n, k)
+    local texScale = stripGeom.texScale(group, k, stackTexLen(group, alt)) -- this strip's stretch/squash.
+    local plan, shift = stripPlan(group, n, k, alt, texScale)
     -- Strip polyline across the whole road.
     local pts, ws = {}, {}
     for i = 1, #divPoints do
@@ -187,6 +228,7 @@ local function updateLayer(group, layerIdx)
       pts[i] = p
       ws[i] = layer.isTrackWidth and w or layer.width
     end
+    stripGeom.shiftStart(pts, ws, shift) -- before the layer flip: the shift is at the road's start.
     if layer.isFlip then
       local m = #pts
       for i = 1, floor(m / 2) do
@@ -197,26 +239,53 @@ local function updateLayer(group, layerIdx)
     geom.resampleUniformNodesWidths(pts, ws, spacing)
     geom.weldShortSegments(pts, ws, decalWeldMinLenM)
 
-    local chunks = stripGeom.splitByLength(pts, ws, segLen, group.segmentOverlap)
-    local numChunks = #chunks
-    for c = 1, numChunks do
-      local ch = chunks[c]
+    local total = stripGeom.measure(pts)
+    if marks then
+      for c = 2, #plan do
+        local f = layer.isFlip and (1 - plan[c].f0) or plan[c].f0
+        marks[#marks + 1] = (stripGeom.pointAtDist(pts, ws, f * total))
+      end
+    end
+    -- This layer's pieces, in its own polyline's metres (a flipped layer runs the plan back to front).
+    local ranges, info = {}, {}
+    for c = 1, #plan do
+      local p = plan[c]
+      if myAlt == nil or p.alt == myAlt then
+        local a, b = p.f0 * total, p.f1 * total
+        if layer.isFlip then a, b = total - b, total - a end
+        ranges[#ranges + 1] = { a, b }
+        info[#info + 1] = p
+      end
+    end
+    local chunks = stripGeom.cutRanges(pts, ws, ranges)
+    for c = 1, #chunks do
+      local ch, r, p = chunks[c], ranges[c], info[c]
       geom.weldShortSegments(ch.pts, ch.ws, decalWeldMinLenM)
       if #ch.pts >= 2 then
         used = used + 1
+        local cp, cw = ch.pts, ch.ws
+        local fStart = r[1] <= 1e-3 and layer.fadeIn or 0.0
+        local fEnd = r[2] >= total - 1e-3 and layer.fadeOut or 0.0
+        if isStripFlip then -- every other strip side by side runs back to front.
+          local m = #cp
+          for i = 1, floor(m / 2) do
+            cp[i], cp[m - i + 1] = cp[m - i + 1], cp[i]
+            cw[i], cw[m - i + 1] = cw[m - i + 1], cw[i]
+          end
+          fStart, fEnd = fEnd, fStart
+        end
         local road = acquireRoad(layer, used, folder, string.format("%s_S%d_%d", layer.name, k, c))
-        road:setField("textureLength", 0, layer.texLen)
+        road:setField("textureLength", 0, layer.isHidden and layer.texLen or layer.texLen * texScale) -- auto layers keep theirs.
         road:setField("renderPriority", 0, max(0, layer.renderPriority + (group.priorityOffset or 0))) -- the array's own priority (see groupMgr.assignAutoPriority).
         road:setField("drivability", 0, -1.0)
         road:setField("material", 0, layer.material or defaultMaterial)
         road:setField("overObjects", 0, tostring(layer.isOverObjects))
-        road:setField("startEndFade", 0, string.format("%f %f", c == 1 and layer.fadeIn or 0.0, c == numChunks and layer.fadeOut or 0.0))
-        local cp, cw = ch.pts, ch.ws
+        road:setField("startEndFade", 0, string.format("%f %f", fStart, fEnd))
         for i = 1, #cp do road:insertNodeNoRegen(cp[i], cw[i], i - 1) end
         road:regenerate()
-        if marks and c > 1 then marks[#marks + 1] = vec3(cp[1]) end
       end
     end
+    ::continue::
   end
 
   layer.isDirty = false
@@ -288,16 +357,60 @@ local function makeLayer(t)
     fadeOut = sliderDefaults.defaultFadeOut,
     pClipped = {}, wClipped = {}, pFlip = {}, wFlip = {},
     decalRoadIds = {},
+    alt = 1, -- alternate stack the layer belongs to (1..group.numAlts).
   }
   for k, v in pairs(t) do layer[k] = v end
   return layer
 end
 
-local function addNewLayer(group, name, material)
+local function addNewLayer(group, name, material, alt)
   group.layers[#group.layers + 1] = makeLayer({
     name = name or string.format("New Layer %d", #group.layers + 1),
     material = material or defaultMaterial,
+    alt = alt or 1,
   })
+end
+
+-- Adds alternate stack numAlts + 1 as a copy of stack `fromAlt`'s user layers (one undo step is the caller's).
+local function addAltStack(group, fromAlt)
+  local nAlts = group.numAlts or 1
+  if nAlts >= stripGeom.maxAlts then return nil end
+  local newAlt = nAlts + 1
+  local copies = {}
+  for _, l in ipairs(group.layers) do
+    if not l.isHidden and (l.alt or 1) == fromAlt then
+      local c = deepCopyLayer(l)
+      c.id = Engine.generateUUID()
+      c.alt = newAlt
+      c.decalRoadId, c.decalRoadIds, c.isDirty = nil, {}, true
+      copies[#copies + 1] = c
+    end
+  end
+  if #copies == 0 then copies[1] = makeLayer({ name = string.format("Alt %d Layer", newAlt), alt = newAlt }) end
+  for _, c in ipairs(copies) do group.layers[#group.layers + 1] = c end
+  group.numAlts = newAlt
+  group.isDirty = true
+  return newAlt
+end
+
+-- Removes alternate stack `alt` and its layers; later stacks move down one.
+local function removeAltStack(group, alt)
+  local nAlts = group.numAlts or 1
+  if nAlts <= 1 then return end
+  local layers = group.layers
+  for i = #layers, 1, -1 do
+    local l = layers[i]
+    if not l.isHidden then
+      if (l.alt or 1) == alt then
+        removeLayer(i, group)
+      elseif (l.alt or 1) > alt then
+        l.alt = l.alt - 1
+      end
+    end
+  end
+  group.numAlts = nAlts - 1
+  for _, l in ipairs(group.layers) do l.isDirty = true end
+  group.isDirty = true
 end
 
 local function duplicateLayer(idx, group)
@@ -425,7 +538,7 @@ local function serializeLayer(layer)
     name = layer.name, id = layer.id, isHidden = layer.isHidden, isEnabled = layer.isEnabled, material = layer.material,
     isFlip = layer.isFlip, isTrackWidth = layer.isTrackWidth, isOverObjects = layer.isOverObjects, width = layer.width,
     position = layer.position, texLen = layer.texLen, fadeIn = layer.fadeIn, fadeOut = layer.fadeOut,
-    renderPriority = layer.renderPriority,
+    renderPriority = layer.renderPriority, alt = layer.alt or 1,
   }
 end
 
@@ -445,6 +558,7 @@ local function deserializeLayer(data)
     fadeIn = data.fadeIn or sliderDefaults.defaultFadeIn,
     fadeOut = data.fadeOut or sliderDefaults.defaultFadeOut,
     renderPriority = data.renderPriority or sliderDefaults.defaultRenderPriority,
+    alt = max(1, min(stripGeom.maxAlts, floor(tonumber(data.alt) or 1))),
   })
 end
 
@@ -477,6 +591,9 @@ M.removeAllLayers = removeAllLayers
 M.removeAllHiddenLayers = removeAllHiddenLayers
 M.addNewLayer = addNewLayer
 M.duplicateLayer = duplicateLayer
+M.addAltStack = addAltStack
+M.removeAltStack = removeAltStack
+M.layerAlt = layerAlt
 
 M.switchOffAllAutoLayers = switchOffAllAutoLayers
 M.addLightTreadMarksLayers = addLightTreadMarksLayers

@@ -252,6 +252,9 @@ local function setFixedWidth(group, width)
   group.isDirty = true
 end
 
+-- Seed for an array's variation (start offsets, length changes). Kept with the array, so its pattern stays put.
+local function newVariationSeed() return math.random(1, 1073741823) end
+
 local pasteGroupProfile -- defined below; addNewGroup uses it for the remembered settings.
 
 local function addNewGroup(name)
@@ -289,6 +292,7 @@ local function addNewGroup(name)
   stripGeom.applyDefaults(g)
 
   g.priorityOffset = 0
+  g.variationSeed = newVariationSeed() -- each array gets its own random pattern (not part of the copied profile).
 
   -- Start from the remembered settings if there are any; otherwise one strip layer (pick its material and it covers every strip).
   if newGroupProfile and type(newGroupProfile.layers) == 'table' and #newGroupProfile.layers > 0 then
@@ -469,6 +473,11 @@ local function deserializeGroup(data, isCreateObject)
   for k, v in pairs(edgeDecalDefaults) do if group[k] == nil then group[k] = v end end
   stripGeom.applyDefaults(group)
   group.priorityOffset = group.priorityOffset or 0
+  if not group.variationSeed then
+    local h = 0 -- older saves: a stable seed from the array's id.
+    for i = 1, #(group.id or "") do h = (h * 31 + string.byte(group.id, i)) % 1073741823 end
+    group.variationSeed = h
+  end
 
   if group.keptObjects and group.sceneTreeFolderId and scenetree.findObjectById(group.sceneTreeFolderId) then
     -- kept folder (locked road across a Lua reload).
@@ -482,7 +491,7 @@ end
 
 -- Fields restored by a single-road undo/redo (everything authorable).
 local undoKeys = {
-  'name', 'id', 'isLoop', 'isEnabled', 'isLink', 'linkId', 'nodes', 'widths', 'nmls', 'roadLength', 'corners', 'isOverObjects', 'priorityOffset',
+  'name', 'id', 'isLoop', 'isEnabled', 'isLink', 'linkId', 'nodes', 'widths', 'nmls', 'roadLength', 'corners', 'isOverObjects', 'priorityOffset', 'variationSeed',
   'isPainting', 'paintMargin', 'paintMaterialIdx',
   'paintedDataBoxXMin', 'paintedDataBoxXMax', 'paintedDataBoxYMin', 'paintedDataBoxYMax',
 }
@@ -566,6 +575,7 @@ M.joinRoadSplines = joinRoadSplines
 M.convertPathsToRoadSplines = convertPathsToRoadSplines
 
 M.serializeGroup = serializeGroup
+M.newVariationSeed = newVariationSeed
 M.deserializeGroup = deserializeGroup
 M.serializeGroupToTable = serializeGroupToTable
 M.recomputeIdMap = recomputeIdMap

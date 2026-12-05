@@ -51,6 +51,8 @@ local isGizmoActive = false
 local isLockShape = false
 local previousSelectedGroupIdx = -1
 local sliderPreEditState = nil
+local viewAlt = {}               -- group id -> alternate stack shown in the Layers tab.
+local pendingAltTab = nil        -- alternate tab to bring to the front next frame (after + or x).
 local isLiveRebuild = true      -- rebuild the DecalRoads every frame while dragging (off: rebuild on release).
 local isShowOutlines = true     -- draw the strip outlines + segment breaks of the selected array.
 local settingsPath = '/settings/editor/roadArray.json' -- remembered settings (user folder), applied to every new array.
@@ -116,12 +118,18 @@ local function getSelectedLayer(group)
   return findLayerById(group, selectedLayerId)
 end
 
+-- The first user layer of alternate stack 1 (the array's main texture); any user layer if that stack is empty.
 local function firstUserLayer(group)
   if not group then return nil end
+  local fallback, fallbackIdx
   for i = 1, #group.layers do
-    if not group.layers[i].isHidden then return group.layers[i], i end
+    local l = group.layers[i]
+    if not l.isHidden then
+      if (l.alt or 1) == 1 then return l, i end
+      if not fallback then fallback, fallbackIdx = l, i end
+    end
   end
-  return nil
+  return fallback, fallbackIdx
 end
 
 -- Remembered settings: the last-edited array's profile (layers/texture, auto layers, strip + segment settings), its node
@@ -347,6 +355,63 @@ local function priorityControls(group)
   im.TextColored(cols.dullWhite, string.format("Strips render at priority %d", groupMgr.basePriority(group) + (group.priorityOffset or 0)))
 end
 
+-- "Variation" section (inside Segmenting): random start offsets and lengths, reversing, reroll.
+local function variationControls(group)
+  im.TextColored(cols.greenB, "Variation:")
+  im.PushStyleVar1(im.StyleVar_GrabMinSize, 20)
+  im.Columns(2, 'raVarCols', false)
+  im.SetColumnWidth(0, 30)
+  resetSlider(group, 'startOffsetVar', arrayDefaults.startOffsetVar, 0.0, 500.0, "Start Offset Variation (m) = +/- %.1f",
+    "Max random amount each strip's start moves forward (starts later) or back (starts before the start line),\n"..
+    "so the strips don't all start on the same line. Each strip's breaks move with its start. 0 = off.",
+    "Adjust Road Array Start Offset Variation")
+  local l1 = firstUserLayer(group)
+  local baseTex = l1 and l1.texLen or 10
+  resetSlider(group, 'texLenVar', arrayDefaults.texLenVar, 0.0, max(0.5, floor((1 - stripGeom.minTexScale) * baseTex * 10) / 10), "Texture Length Variation (m) = +/- %.1f",
+    "Max random amount each strip's texture is stretched or squashed: its texture length changes by up to this much\n"..
+    "(the main layer's; other layers scale with it). Each strip side by side gets its own, the same along its whole length. 0 = off.",
+    "Adjust Road Array Texture Length Variation")
+  im.Columns(1)
+  im.PopStyleVar()
+  groupCheckbox(group, 'isFlipAltStrips', "Flip every other strip",
+    "Side by side, every second strip runs back to front (like the layer's Flip Direction).\nRight and left are as seen looking from the first node towards the last.",
+    "Toggle Road Array Flip Every Other Strip")
+  if group.isFlipAltStrips or (group.numAlts or 1) > 1 then
+    im.Indent()
+    im.Text("First strip on the"); im.SameLine()
+    if im.RadioButton1("Right###raFlipFromRight", not group.isFlipAltFromLeft) and group.isFlipAltFromLeft then
+      local pre = groupMgr.deepCopyGroup(group)
+      group.isFlipAltFromLeft = false; group.isDirty = true
+      commitSingle("Road Array Count Strips From Right", pre, group)
+    end
+    im.tooltip("Strips are counted from the right: the rightmost is normal and uses Alt 1, the one left of it is flipped\nand uses Alt 2, and so on.")
+    im.SameLine()
+    if im.RadioButton1("Left###raFlipFromLeft", group.isFlipAltFromLeft) and not group.isFlipAltFromLeft then
+      local pre = groupMgr.deepCopyGroup(group)
+      group.isFlipAltFromLeft = true; group.isDirty = true
+      commitSingle("Road Array Count Strips From Left", pre, group)
+    end
+    im.tooltip("Strips are counted from the left: the leftmost is normal and uses Alt 1, the one right of it is flipped\nand uses Alt 2, and so on.")
+    im.Unindent()
+  end
+  if (group.startOffsetVar or 0) > 0 or (group.texLenVar or 0) > 0 then
+    if im.Button("New random pattern###raReseed") then
+      local pre = groupMgr.deepCopyGroup(group)
+      group.variationSeed = groupMgr.newVariationSeed()
+      group.isDirty = true
+      for _, l in ipairs(group.layers) do l.isDirty = true end
+      commitSingle("Reroll Road Array Variation", pre, group)
+    end
+    im.tooltip("Reroll this array's random start offsets and texture lengths.")
+  end
+  local nAlts = group.numAlts or 1
+  if nAlts > 1 then
+    im.TextColored(cols.dullWhite, string.format("Strips take turns side by side between %d alternate layer stacks (Layers tab).", nAlts))
+  else
+    im.TextColored(cols.dullWhite, "Add alternate layer stacks with + in the Layers tab.")
+  end
+end
+
 -- "Array" tab: strip texture, layout, segmenting.
 local function arrayControls(group)
   local icons = editor.icons
@@ -365,6 +430,8 @@ local function arrayControls(group)
     im.SameLine()
     im.SetCursorPosY(im.GetCursorPosY() + max(0, (iconsBig.y - im.GetTextLineHeight()) * 0.5))
     im.Text(layer.material or 'Not Selected')
+    local nAlts = group.numAlts or 1
+    if nAlts > 1 then im.TextColored(cols.dullWhite, string.format("(Alt 1; %d alternate layer stacks in the Layers tab)", nAlts)) end
     im.TextColored(cols.dullWhite, "Texture length, render priority, fades etc. are in the Layers tab;")
     im.TextColored(cols.dullWhite, "each layer is applied to every strip.")
   else
@@ -449,6 +516,9 @@ local function arrayControls(group)
     im.TextColored(cols.dullWhite, string.format("~%.0f m pieces, ~%d per strip", L, pieces))
   end
   im.TextColored(cols.dullWhite, string.format("DecalRoads in this array: %d", layerMgr.countRoads(group)))
+  im.Separator()
+
+  variationControls(group)
   im.Separator()
 
   priorityControls(group)
@@ -584,9 +654,56 @@ local function layersControls(selGroup)
   local icons = editor.icons
   im.TextColored(cols.greenB, "Layers (each one is applied to every strip):")
   local layers = selGroup.layers
+
+  -- Alternate layer stacks: one tab each. Side by side, the strips take turns between the stacks (first strip Alt 1,
+  -- next Alt 2, ...), each strip built from its stack's layers along its whole length. "+" adds a stack (a copy of the
+  -- one on show); a tab's x removes it.
+  local nAlts = max(1, selGroup.numAlts or 1)
+  local curAlt = min(viewAlt[selGroup.id] or 1, nAlts)
+  local removeAlt
+  if im.BeginTabBar("raAltTabs", im.TabBarFlags_FittingPolicyScroll) then
+    for a = 1, nAlts do
+      local flags = (pendingAltTab == a) and im.TabItemFlags_SetSelected or 0
+      local open = nAlts > 1 and im.BoolPtr(true) or nil
+      if im.BeginTabItem(string.format("Alt %d###raAlt%d", a, a), open, flags) then
+        curAlt = a
+        im.EndTabItem()
+      end
+      im.tooltip(nAlts > 1 and string.format("Layer stack for every %s strip side by side, starting with strip %d (counted from the edge set under Variation).", nAlts == 2 and "other" or (nAlts .. "th"), a) or "The array's layer stack.")
+      if open and open[0] == false then removeAlt = a end
+    end
+    pendingAltTab = nil
+    if nAlts < stripGeom.maxAlts then
+      if im.TabItemButton("+###raAddAlt", im.TabItemFlags_Trailing) then
+        local pre = groupMgr.deepCopyGroup(selGroup)
+        local newAlt = layerMgr.addAltStack(selGroup, curAlt)
+        if newAlt then
+          commitSingle("Add Alternate Layer Stack", pre, selGroup)
+          curAlt, pendingAltTab = newAlt, newAlt
+        end
+      end
+      im.tooltip(string.format("Add an alternate layer stack (a copy of Alt %d to change). Side by side, the strips take turns\nbetween the stacks. Up to %d.", curAlt, stripGeom.maxAlts))
+    end
+    im.EndTabBar()
+  end
+  if removeAlt then
+    local pre = groupMgr.deepCopyGroup(selGroup)
+    layerMgr.removeAltStack(selGroup, removeAlt)
+    commitSingle("Remove Alternate Layer Stack", pre, selGroup)
+    if curAlt >= removeAlt then curAlt = max(1, curAlt - 1) end
+    pendingAltTab = curAlt
+    selectedLayerId = nil
+    materialSelectionMgr.closeWindow()
+  end
+  if viewAlt[selGroup.id] and viewAlt[selGroup.id] ~= curAlt then materialSelectionMgr.closeWindow() end
+  viewAlt[selGroup.id] = curAlt
+
   local selectedLayer = getSelectedLayer(selGroup)
-  if not selectedLayer or selectedLayer.isHidden then
-    selectedLayer = firstUserLayer(selGroup)
+  if not selectedLayer or selectedLayer.isHidden or (selectedLayer.alt or 1) ~= curAlt then
+    selectedLayer = nil
+    for _, l in ipairs(layers) do
+      if not l.isHidden and (l.alt or 1) == curAlt then selectedLayer = l; break end
+    end
     selectedLayerId = selectedLayer and selectedLayer.id or nil
   end
 
@@ -600,7 +717,7 @@ local function layersControls(selGroup)
     local wCtr = 61322
     for i = 1, #layers do
       local layer = layers[i]
-      if not layer.isHidden then
+      if not layer.isHidden and (layer.alt or 1) == curAlt then
         materialThumb(layer.material, iconsSmall)
         im.SameLine()
         if im.Selectable1("###" .. tostring(wCtr), layer.id == selectedLayerId, bit.bor(im.SelectableFlags_SpanAllColumns, im.SelectableFlags_AllowItemOverlap)) then
@@ -671,12 +788,12 @@ local function layersControls(selGroup)
   im.PushStyleVar2(im.StyleVar_ItemSpacing, im.ImVec2(4, 2))
   if editor.uiIconImageButton(icons.roadStackPlus, iconsBig, cols.blueB, nil, nil, 'raAddLayerBtn') then
     local pre = groupMgr.deepCopyGroup(selGroup)
-    layerMgr.addNewLayer(selGroup)
+    layerMgr.addNewLayer(selGroup, nil, nil, curAlt)
     selectedLayerId = selGroup.layers[#selGroup.layers].id
     selGroup.isDirty = true
     commitSingle("Add New Layer", pre, selGroup)
   end
-  im.tooltip('Add a new layer (built on every strip).')
+  im.tooltip('Add a new layer to this stack (built on every strip).')
   im.SameLine()
   local selLayer, selIdx = getSelectedLayer(selGroup)
   if selLayer and selLayer.isEnabled and not selLayer.isHidden then
@@ -705,10 +822,11 @@ local function layersControls(selGroup)
   end
   im.tooltip('Select a new material for the selected layer (all strips).')
   im.SameLine()
+  materialThumb(selLayer.material, iconsBig)
+  im.SameLine()
   im.SetCursorPosY(im.GetCursorPosY() + max(0, (iconsBig.y - im.GetTextLineHeight()) * 0.5))
   im.Text('Material: [' .. (selLayer.material or 'Not Selected') .. ']')
   im.Dummy(im.ImVec2(0, 3))
-
   im.Separator()
   im.TextColored(cols.greenB, "Layer Properties:")
   im.Columns(2, "raFlipTrackRow", false)
@@ -743,8 +861,8 @@ local function layersControls(selGroup)
   if not selLayer.isTrackWidth then
     layerSlider(selGroup, selLayer, 'width', sliderDefaults.defaultWidth, 0.1, 30.0, "Width (m) = %.2f", 'Width of the layer on each strip.', "Width")
   end
-  layerSlider(selGroup, selLayer, 'position', sliderDefaults.defaultLateralPosition, latMin, latMax, "Lateral Position = %.2f", 'Position across each strip (-1 = left edge, 0 = centre, 1 = right edge).', "Position")
   layerSlider(selGroup, selLayer, 'texLen', sliderDefaults.defaultTexLength, 1.0, 200.0, "Tex Length (m) = %.1f", 'Texture length of the layer.', "Tex Length")
+  layerSlider(selGroup, selLayer, 'position', sliderDefaults.defaultLateralPosition, latMin, latMax, "Lateral Position = %.2f", 'Position across each strip (-1 = left edge, 0 = centre, 1 = right edge).', "Position")
   layerSlider(selGroup, selLayer, 'renderPriority', sliderDefaults.defaultRenderPriority, 0, 100, "Render Priority = %d", "Render priority of the layer. The array's priority offset (Array tab) is added on top.", "Render Priority", true)
   layerSlider(selGroup, selLayer, 'fadeIn', sliderDefaults.defaultFadeIn, fadeMin, fadeMax, "Fade In (m) = %.1f", 'Fade in at the start of each strip.', "Fade In")
   layerSlider(selGroup, selLayer, 'fadeOut', sliderDefaults.defaultFadeOut, fadeMin, fadeMax, "Fade Out (m) = %.1f", 'Fade out at the end of each strip.', "Fade Out")
